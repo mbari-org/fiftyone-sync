@@ -88,6 +88,22 @@ def fastvss_ws_test_timeout_seconds() -> float:
     return _env_float("FASTVSS_WS_TEST_TIMEOUT", 120.0)
 
 
+def fastvss_max_retries() -> int:
+    """Max retry attempts after a failed embedding job (FASTVSS_MAX_RETRIES, default 2)."""
+    raw = os.environ.get("FASTVSS_MAX_RETRIES", "").strip()
+    if raw:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            pass
+    return 2
+
+
+def fastvss_retry_delay_seconds() -> float:
+    """Seconds to wait between retry attempts (FASTVSS_RETRY_DELAY, default 5)."""
+    return _env_float("FASTVSS_RETRY_DELAY", 5.0)
+
+
 def describe_error(exc: BaseException) -> str:
     """
     Render an exception for a log line, never as an empty string.
@@ -179,9 +195,12 @@ async def queue_embedding_job(
             "error": None,
         }
 
-    async def run_job() -> None:
+    # _attempt returns a result dict plus a "retryable" key indicating whether
+    # the failure was due to a transient network/timeout condition.
+    async def _attempt(attempt_num: int) -> dict[str, Any]:
         logger.info(
-            "[embedding_service] run_job started job_id=%s project=%r FASTVSS_BASE_URL=%s",
+            "[embedding_service] attempt %d job_id=%s project=%r FASTVSS_BASE_URL=%s",
+            attempt_num,
             job_id,
             project,
             FASTVSS_BASE_URL,
@@ -216,6 +235,9 @@ async def queue_embedding_job(
                             r.status_code,
                             r.headers.get("location", ""),
                         )
+                # 4xx are non-retryable (bad request / auth); 5xx are retryable
+                if resp.is_client_error:
+                    resp.raise_for_status()
                 resp.raise_for_status()
                 data = resp.json()
                 logger.info(
@@ -228,156 +250,121 @@ async def queue_embedding_job(
             if fastvss_job_id:
                 async with _queue_lock:
                     _job_map[job_id] = (str(fastvss_job_id), project)
-                _queue_results[job_id] = {
-                    "status": "pending",
-                    "embeddings": None,
-                    "error": None,
-                    "fastvss_job_id": fastvss_job_id,
-                }
 
-                async def wait_job() -> None:
-                    if not FASTVSS_BASE_URL:
-                        return
-                    if FASTVSS_BASE_URL.startswith("https://"):
-                        ws_base = "wss://" + FASTVSS_BASE_URL[8:]
-                    elif FASTVSS_BASE_URL.startswith("http://"):
-                        ws_base = "ws://" + FASTVSS_BASE_URL[7:]
-                    else:
-                        ws_base = "ws://" + FASTVSS_BASE_URL
-                    url = fastvss_ws_job_url(ws_base, str(fastvss_job_id), project)
-                    origin = fastvss_ws_origin_from_base(ws_base)
-                    logger.info(
-                        "[embedding_service] WebSocket connect ws_base=%s job_id=%s project=%s url=%s",
-                        ws_base,
-                        fastvss_job_id,
-                        project,
-                        url,
-                    )
-                    try:
-                        async with websockets.connect(
-                            url,
-                            open_timeout=fastvss_ws_connect_timeout_seconds(),
-                            close_timeout=5,
-                            max_size=10 * 1024 * 1024,
-                            additional_headers={"Origin": origin},
-                        ) as ws:
-                            job_timeout = fastvss_ws_max_wait_seconds()
-                            idle_timeout = fastvss_ws_idle_timeout_seconds()
-                            start = time.monotonic()
-                            deadline = start + job_timeout
-                            frames = 0
-                            def budget_msg(n: int) -> str:
-                                return (
-                                    f"job did not finish within {job_timeout:.0f}s "
-                                    f"(received {n} status frames; raise "
-                                    "FASTVSS_WS_MAX_WAIT if the embed service is "
-                                    "simply backed up)"
-                                )
+                if FASTVSS_BASE_URL.startswith("https://"):
+                    ws_base = "wss://" + FASTVSS_BASE_URL[8:]
+                elif FASTVSS_BASE_URL.startswith("http://"):
+                    ws_base = "ws://" + FASTVSS_BASE_URL[7:]
+                else:
+                    ws_base = "ws://" + FASTVSS_BASE_URL
+                ws_url = fastvss_ws_job_url(ws_base, str(fastvss_job_id), project)
+                origin = fastvss_ws_origin_from_base(ws_base)
+                logger.info(
+                    "[embedding_service] WebSocket connect ws_base=%s job_id=%s project=%s url=%s",
+                    ws_base,
+                    fastvss_job_id,
+                    project,
+                    ws_url,
+                )
+                try:
+                    async with websockets.connect(
+                        ws_url,
+                        open_timeout=fastvss_ws_connect_timeout_seconds(),
+                        close_timeout=5,
+                        max_size=10 * 1024 * 1024,
+                        additional_headers={"Origin": origin},
+                    ) as ws:
+                        job_timeout = fastvss_ws_max_wait_seconds()
+                        idle_timeout = fastvss_ws_idle_timeout_seconds()
+                        start = time.monotonic()
+                        deadline = start + job_timeout
+                        frames = 0
 
-                            while True:
-                                now = time.monotonic()
-                                budget_left = deadline - now
-                                if budget_left <= 0:
-                                    async with _queue_lock:
-                                        _queue_results[job_id] = {
-                                            "status": "failed",
-                                            "embeddings": None,
-                                            "error": budget_msg(frames),
-                                        }
-                                        _job_map.pop(job_id, None)
-                                    return
-                                # Wait at most `idle_timeout` for the next frame, never the
-                                # bare remaining budget clamped to a floor: that turns the job
-                                # deadline into an inter-frame watchdog which any momentary
-                                # stall trips. Attribute the timeout to whichever limit
-                                # actually elapsed.
-                                wait_next = min(idle_timeout, budget_left)
-                                try:
-                                    raw = await asyncio.wait_for(
-                                        ws.recv(), timeout=wait_next
+                        def budget_msg(n: int) -> str:
+                            return (
+                                f"job did not finish within {job_timeout:.0f}s "
+                                f"(received {n} status frames; raise "
+                                "FASTVSS_WS_MAX_WAIT if the embed service is "
+                                "simply backed up)"
+                            )
+
+                        while True:
+                            now = time.monotonic()
+                            budget_left = deadline - now
+                            if budget_left <= 0:
+                                return {
+                                    "status": "failed",
+                                    "embeddings": None,
+                                    "error": budget_msg(frames),
+                                    "retryable": True,
+                                }
+                            # Wait at most `idle_timeout` for the next frame, never the
+                            # bare remaining budget clamped to a floor: that turns the job
+                            # deadline into an inter-frame watchdog which any momentary
+                            # stall trips. Attribute the timeout to whichever limit
+                            # actually elapsed.
+                            wait_next = min(idle_timeout, budget_left)
+                            try:
+                                raw = await asyncio.wait_for(ws.recv(), timeout=wait_next)
+                            except (TimeoutError, asyncio.TimeoutError):
+                                if time.monotonic() >= deadline:
+                                    error = budget_msg(frames)
+                                else:
+                                    error = (
+                                        f"no message from Fast-VSS for {wait_next:.1f}s "
+                                        f"after {now - start:.0f}s (received {frames} "
+                                        "status frames); connection or service stalled"
                                     )
-                                except (TimeoutError, asyncio.TimeoutError):
-                                    if time.monotonic() >= deadline:
-                                        error = budget_msg(frames)
-                                    else:
-                                        error = (
-                                            f"no message from Fast-VSS for {wait_next:.1f}s "
-                                            f"after {now - start:.0f}s (received {frames} "
-                                            "status frames); connection or service stalled"
-                                        )
-                                    async with _queue_lock:
-                                        _queue_results[job_id] = {
-                                            "status": "failed",
-                                            "embeddings": None,
-                                            "error": error,
-                                        }
-                                        _job_map.pop(job_id, None)
-                                    return
-                                frames += 1
-                                msg = json.loads(raw)
-                                status = msg.get("status")
-                                logger.debug(
-                                    "[embedding_service] WebSocket recv status=%s keys=%s",
+                                return {
+                                    "status": "failed",
+                                    "embeddings": None,
+                                    "error": error,
+                                    "retryable": True,
+                                }
+                            frames += 1
+                            msg = json.loads(raw)
+                            status = msg.get("status")
+                            logger.debug(
+                                "[embedding_service] WebSocket recv status=%s keys=%s",
+                                status,
+                                list(msg.keys()) if isinstance(msg, dict) else "n/a",
+                            )
+                            if status == "done":
+                                logger.info("[embedding_service] WebSocket status=done")
+                                result = msg.get("result")
+                                emb = result if result is not None else msg
+                                return {
+                                    "status": "completed",
+                                    "embeddings": emb,
+                                    "error": None,
+                                }
+                            if status in ("failed", "error"):
+                                err_msg = msg.get("message", str(msg) if status == "error" else "Job failed")
+                                logger.warning(
+                                    "[embedding_service] WebSocket status=%s: %s",
                                     status,
-                                    list(msg.keys()) if isinstance(msg, dict) else "n/a",
+                                    err_msg,
                                 )
-                                if status == "done":
-                                    logger.info("[embedding_service] WebSocket status=done")
-                                    result = msg.get("result")
-                                    emb = result if result is not None else msg
-                                    async with _queue_lock:
-                                        _queue_results[job_id] = {
-                                            "status": "completed",
-                                            "embeddings": emb,
-                                            "error": None,
-                                        }
-                                        _job_map.pop(job_id, None)
-                                    return
-                                if status == "failed":
-                                    err_msg = msg.get("message", "Job failed")
-                                    logger.warning(
-                                        "[embedding_service] WebSocket status=failed: %s",
-                                        err_msg,
-                                    )
-                                    async with _queue_lock:
-                                        _queue_results[job_id] = {
-                                            "status": "failed",
-                                            "embeddings": None,
-                                            "error": err_msg,
-                                        }
-                                        _job_map.pop(job_id, None)
-                                    return
-                                if status == "error":
-                                    err_msg = msg.get("message", str(msg))
-                                    logger.warning(
-                                        "[embedding_service] WebSocket status=error: %s",
-                                        err_msg,
-                                    )
-                                    async with _queue_lock:
-                                        _queue_results[job_id] = {
-                                            "status": "failed",
-                                            "embeddings": None,
-                                            "error": err_msg,
-                                        }
-                                        _job_map.pop(job_id, None)
-                                    return
-                    except Exception as e:
-                        logger.warning(
-                            "[embedding_service] WebSocket failed job=%s: %s (%s)",
-                            job_id,
-                            e,
-                            type(e).__name__,
-                        )
-                        logger.debug("[embedding_service] WebSocket exception", exc_info=True)
-                        async with _queue_lock:
-                            _queue_results[job_id] = {
-                                "status": "failed",
-                                "embeddings": None,
-                                "error": str(e),
-                            }
-                            _job_map.pop(job_id, None)
-
-                asyncio.create_task(wait_job())
+                                # Application-level failure from Fast-VSS — not retryable
+                                return {
+                                    "status": "failed",
+                                    "embeddings": None,
+                                    "error": err_msg,
+                                    "retryable": False,
+                                }
+                except Exception as e:
+                    logger.warning(
+                        "[embedding_service] WebSocket failed job=%s: %s",
+                        job_id,
+                        describe_error(e),
+                    )
+                    logger.debug("[embedding_service] WebSocket exception", exc_info=True)
+                    return {
+                        "status": "failed",
+                        "embeddings": None,
+                        "error": describe_error(e),
+                        "retryable": True,
+                    }
             else:
                 keys = (
                     list(data.keys())
@@ -390,35 +377,29 @@ async def queue_embedding_job(
                 )
                 emb = extract_sync_embeddings(data)
                 if emb is not None:
-                    async with _queue_lock:
-                        _queue_results[job_id] = {
-                            "status": "completed",
-                            "embeddings": emb,
-                            "error": None,
-                        }
-                else:
-                    if isinstance(data, dict):
-                        err_msg = (
-                            data.get("error")
-                            or data.get("message")
-                            or data.get("Comment")
-                            or f"no job_id and no embeddings (keys={keys})"
-                        )
-                    else:
-                        err_msg = f"no job_id and no embeddings ({type(data).__name__})"
-                    logger.warning(
-                        "[embedding_service] POST has no job_id/embeddings project=%r: %s",
-                        project,
-                        err_msg,
+                    return {"status": "completed", "embeddings": emb, "error": None}
+                if isinstance(data, dict):
+                    err_msg = (
+                        data.get("error")
+                        or data.get("message")
+                        or data.get("Comment")
+                        or f"no job_id and no embeddings (keys={keys})"
                     )
-                    async with _queue_lock:
-                        _queue_results[job_id] = {
-                            "status": "failed",
-                            "embeddings": None,
-                            "error": str(err_msg),
-                        }
+                else:
+                    err_msg = f"no job_id and no embeddings ({type(data).__name__})"
+                logger.warning(
+                    "[embedding_service] POST has no job_id/embeddings project=%r: %s",
+                    project,
+                    err_msg,
+                )
+                return {
+                    "status": "failed",
+                    "embeddings": None,
+                    "error": str(err_msg),
+                    "retryable": False,
+                }
         except Exception as e:
-            err_detail = str(e)
+            err_detail = describe_error(e)
             resp_attrs = ""
             if hasattr(e, "response") and e.response is not None:
                 r = e.response
@@ -426,18 +407,42 @@ async def queue_embedding_job(
                     f" response_status={r.status_code} response_url={r.url} "
                     f"location={r.headers.get('location', '')}"
                 )
+                # 4xx: non-retryable
+                retryable = not r.is_client_error
+            else:
+                retryable = True
             logger.exception(
-                "[embedding_service] POST failed: %s (%s)%s",
+                "[embedding_service] POST failed: %s%s",
                 err_detail,
-                type(e).__name__,
                 resp_attrs,
             )
-            async with _queue_lock:
-                _queue_results[job_id] = {
-                    "status": "failed",
-                    "embeddings": None,
-                    "error": str(e),
-                }
+            return {
+                "status": "failed",
+                "embeddings": None,
+                "error": err_detail,
+                "retryable": retryable,
+            }
+
+    async def run_job() -> None:
+        max_retries = fastvss_max_retries()
+        retry_delay = fastvss_retry_delay_seconds()
+        result: dict[str, Any] = {"status": "failed", "embeddings": None, "error": "no attempts made"}
+        for attempt in range(max_retries + 1):
+            result = await _attempt(attempt + 1)
+            if result["status"] == "completed" or not result.get("retryable", True):
+                break
+            if attempt < max_retries:
+                logger.warning(
+                    "[embedding_service] attempt %d/%d failed (retryable), retrying in %.0fs: %s",
+                    attempt + 1,
+                    max_retries + 1,
+                    retry_delay,
+                    result.get("error"),
+                )
+                await asyncio.sleep(retry_delay)
+        async with _queue_lock:
+            _queue_results[job_id] = {k: v for k, v in result.items() if k != "retryable"}
+            _job_map.pop(job_id, None)
 
     asyncio.create_task(run_job())
     return job_id
