@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.17.3 (2026-12-16)
+
+### Bug Fixes
+
+- **app**: Add retry logic to embedding jobs, reduce poll interval to 10s (#47)
+  ([#47](https://github.com/mbari-org/fiftyone-sync/pull/47),
+  [`9dba0b5`](https://github.com/mbari-org/fiftyone-sync/commit/9dba0b507bfa77330dfee931b14cef6026363ef3))
+
+
 ## v0.17.2 (2026-11-10)
 
 ### Bug Fixes
