@@ -835,7 +835,7 @@ LAUNCHER_TEMPLATE = r"""
                       if (s.status === 'queued' || s.status === 'started' || s.status === 'deferred') {
                         syncStatus.textContent = s.status === 'started' ? 'Sync in progress…' : 'Sync queued…';
                         if (syncLogPanel) syncLogPanel.classList.add('visible');
-                        updateLogPanel(function() { setTimeout(poll, 2500); });
+                        updateLogPanel(function() { setTimeout(poll, 10000); });
                         return;
                       }
                       if (s.status === 'failed') {
@@ -889,7 +889,7 @@ LAUNCHER_TEMPLATE = r"""
                       }
                       syncStatus.textContent = 'Sync: ' + (s.status || 'unknown');
                       if (syncLogPanel) syncLogPanel.classList.add('visible');
-                      updateLogPanel(function() { setTimeout(poll, 2500); });
+                      updateLogPanel(function() { setTimeout(poll, 10000); });
                     })
                     .catch(function(err) {
                       syncStatus.textContent = 'Status check failed: ' + (err.message || 'Network error');
